@@ -132,8 +132,6 @@ const IMAGE_MAX_RATIO = 3;
 const IMAGE_OUTPUT_FORMAT = "png";
 const DEFAULT_IMAGE_POLL_INTERVAL_MS = 5000;
 const DEFAULT_IMAGE_POLL_TIMEOUT_MS = 1800000;
-const MANAGED_IMAGE_ORIGIN = "https://video.52token.org";
-const EDGE_IMAGE_PATH_PREFIX = "/v1/image-content/";
 const FIXED_IMAGE_RATIOS = ["1:1", "4:3", "3:4", "16:9", "9:16"] as const;
 
 const GEMINI_SUPPORTED_RATIOS = ["1:1", "1:4", "1:8", "2:3", "3:2", "3:4", "4:1", "4:3", "4:5", "5:4", "8:1", "9:16", "16:9", "21:9"];
@@ -294,18 +292,18 @@ function imagePayloadItems(payload: ImageApiResponse, depth = 0): unknown[] {
     return items;
 }
 
-function resolveManagedImageUrl(value: string, config: AiConfig) {
+function resolveImageResultUrl(value: string, config: AiConfig) {
     const raw = value.trim();
     if (raw.startsWith("data:image/")) return raw;
     if (!raw || raw.startsWith("//")) throw new Error("图片接口返回了无效媒体地址");
     try {
         const gateway = new URL(config.baseUrl.trim());
-        const target = raw.startsWith("/") ? new URL(raw, raw.startsWith(EDGE_IMAGE_PATH_PREFIX) ? MANAGED_IMAGE_ORIGIN : gateway.origin) : new URL(raw);
-        if (target.origin === MANAGED_IMAGE_ORIGIN && target.pathname.startsWith(EDGE_IMAGE_PATH_PREFIX)) return target.toString();
+        const target = new URL(raw, gateway.origin);
+        if (!target.username && !target.password && (target.protocol === "https:" || (target.protocol === "http:" && target.origin === gateway.origin))) return target.toString();
     } catch {
         // Fall through to a user-safe media policy error.
     }
-    throw new Error("图片接口返回了外部媒体地址，请通过支持媒体代理的中转站端点调用");
+    throw new Error("图片接口返回了无效或不安全的图片地址");
 }
 
 function parseImagePayload(payload: ImageApiResponse, config: AiConfig) {
@@ -316,7 +314,7 @@ function parseImagePayload(payload: ImageApiResponse, config: AiConfig) {
     const images = imagePayloadItems(payload)
         .map(resolveImageDataUrl)
         .filter((value): value is string => Boolean(value))
-        .map((dataUrl) => ({ id: nanoid(), dataUrl: resolveManagedImageUrl(dataUrl, config) }));
+        .map((dataUrl) => ({ id: nanoid(), dataUrl: resolveImageResultUrl(dataUrl, config) }));
 
     if (images.length === 0) {
         // Check whether the response contains data in an unrecognized format.
@@ -879,7 +877,7 @@ export async function requestGeneration(config: AiConfig, prompt: string, option
     const quality = normalizeQuality(config.quality);
     const requestSize = fixedTier ? undefined : resolveRequestSize(quality, config.size);
     const background = normalizeBackground(config.background);
-    const responseFormat = fixedTier ? "url" : imageResponseFormat(requestConfig);
+    const responseFormat = imageResponseFormat(requestConfig);
     const asyncMode = requestConfig.imageDispatchMode === "async";
     try {
         const response = await axios.post<ImageTaskResponse>(
@@ -980,7 +978,7 @@ export async function requestEdit(config: AiConfig, prompt: string, references: 
     formData.set("model", requestConfig.model);
     formData.set("prompt", withSystemPrompt(requestConfig, requestPrompt));
     formData.set("n", String(n));
-    const responseFormat = fixedTier ? "url" : imageResponseFormat(requestConfig);
+    const responseFormat = imageResponseFormat(requestConfig);
     formData.set("response_format", responseFormat);
     if (responseFormat === "b64_json") formData.set("output_format", IMAGE_OUTPUT_FORMAT);
     if (fixedTier) {

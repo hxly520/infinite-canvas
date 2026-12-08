@@ -15,9 +15,9 @@ import { imageReferenceLabel } from "@/lib/image-reference-prompt";
 import { modelOptionLabel, modelOptionName, useConfigStore, useEffectiveConfig, type AiConfig } from "@/stores/use-config-store";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { nanoid } from "nanoid";
-import { formatBytes, formatDuration, getDataUrlByteSize, readImageMeta } from "@/lib/image-utils";
+import { formatBytes, formatDuration } from "@/lib/image-utils";
 import { requestEdit, requestGeneration } from "@/services/api/image";
-import { deleteStoredImages, resolveImageUrl, uploadImage } from "@/services/image-storage";
+import { deleteStoredImages, getImageBlob, prepareGeneratedImage, resolveImageUrl, uploadImage } from "@/services/image-storage";
 import { useAssetStore } from "@/stores/use-asset-store";
 import { useWorkbenchAgentStore } from "@/stores/use-workbench-agent-store";
 import type { ReferenceImage } from "@/types/image";
@@ -38,6 +38,7 @@ type GenerationResult = {
     id: string;
     status: "pending" | "success" | "failed";
     image?: GeneratedImage;
+    deliveryImage?: { id: string; dataUrl: string };
     error?: string;
 };
 
@@ -231,8 +232,18 @@ export default function ImagePage() {
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [autoRunToken]);
 
-    const downloadImage = (image: GeneratedImage, index: number) => {
-        saveAs(image.dataUrl, `image-${index + 1}.png`);
+    const downloadImage = async (image: GeneratedImage, index: number) => {
+        try {
+            const stored = image.storageKey ? await getImageBlob(image.storageKey).catch(() => null) : null;
+            if (stored) saveAs(stored, `image-${index + 1}.png`);
+            else {
+                const response = await fetch(image.dataUrl, { credentials: "omit", referrerPolicy: "no-referrer", signal: AbortSignal.timeout(60000) });
+                if (!response.ok) throw new Error(t("imageWorkbench.downloadHttpFailed", { status: response.status }));
+                saveAs(await response.blob(), `image-${index + 1}.png`);
+            }
+        } catch (error) {
+            message.error(error instanceof Error ? error.message : t("imageWorkbench.downloadNetworkFailed"));
+        }
     };
 
     const addResultToReferences = async (image: GeneratedImage, index: number) => {
@@ -324,16 +335,29 @@ export default function ImagePage() {
 
     const runGenerationSlot = async (index: number, snapshot: { text: string; config: AiConfig; references: ReferenceImage[] }) => {
         const itemStartedAt = performance.now();
+        let deliveryImage: GenerationResult["deliveryImage"];
         try {
             const result = snapshot.references.length ? await requestEdit(snapshot.config, snapshot.text, snapshot.references) : await requestGeneration(snapshot.config, snapshot.text);
             const image = result[0];
             if (!image) throw new Error(t("imageWorkbench.missingResult"));
-            const meta = await readImageMeta(image.dataUrl);
-            const nextImage = { id: image.id, dataUrl: image.dataUrl, durationMs: performance.now() - itemStartedAt, width: meta.width, height: meta.height, bytes: getDataUrlByteSize(image.dataUrl) };
-            setResults((value) => updateResultAt(value, index, { status: "success", image: nextImage }));
+            deliveryImage = image;
+            return await prepareResultImage(index, image, itemStartedAt);
+        } catch (error) {
+            const detail = error instanceof Error ? error.message : t("workbench.generationFailed");
+            const reason = deliveryImage ? t("imageWorkbench.deliveryFailed", { reason: detail }) : detail;
+            setResults((value) => updateResultAt(value, index, { status: "failed", deliveryImage, error: reason }));
+            throw new Error(reason);
+        }
+    };
+
+    const prepareResultImage = async (index: number, image: { id: string; dataUrl: string }, startedAt: number): Promise<GeneratedImage> => {
+        try {
+            const prepared = await prepareGeneratedImage(image.dataUrl);
+            const nextImage = { id: image.id, ...prepared, durationMs: performance.now() - startedAt };
+            setResults((value) => updateResultAt(value, index, { status: "success", image: nextImage, deliveryImage: undefined, error: undefined }));
             return nextImage;
         } catch (error) {
-            setResults((value) => updateResultAt(value, index, { status: "failed", error: error instanceof Error ? error.message : t("workbench.generationFailed") }));
+            setResults((value) => updateResultAt(value, index, { status: "failed", deliveryImage: image, error: t("imageWorkbench.deliveryFailed", { reason: error instanceof Error ? error.message : t("imageWorkbench.invalidImageContent") }) }));
             throw error;
         }
     };
@@ -346,13 +370,14 @@ export default function ImagePage() {
     };
 
     const retryResult = async (index: number) => {
-        const snapshot = buildRequestSnapshot();
+        const deliveryImage = results[index]?.deliveryImage;
+        const snapshot = deliveryImage ? { text: prompt.trim(), config: { ...effectiveConfig, model, count: "1" }, references: [...references] } : buildRequestSnapshot();
         if (!snapshot) return;
         setPreviewLog(null);
         setResults((value) => updateResultAt(value, index, { status: "pending", error: undefined, image: undefined }));
         const retryStartedAt = performance.now();
         try {
-            const image = await runGenerationSlot(index, snapshot);
+            const image = deliveryImage ? await prepareResultImage(index, deliveryImage, retryStartedAt) : await runGenerationSlot(index, snapshot);
             let logImage = image;
             try {
                 logImage = await persistGeneratedImage(image);
@@ -520,7 +545,7 @@ export default function ImagePage() {
                                     result.status === "success" && result.image ? (
                                         <ResultImageCard key={result.id} image={result.image} index={index} onEdit={addResultToReferences} onDownload={downloadImage} onSaveAsset={saveResultToAssets} />
                                     ) : result.status === "failed" ? (
-                                        <FailedImageCard key={result.id} error={result.error || t("workbench.generationFailed")} onRetry={() => retryResult(index)} />
+                                        <FailedImageCard key={result.id} error={result.error || t("workbench.generationFailed")} downloadOnly={Boolean(result.deliveryImage)} onRetry={() => retryResult(index)} />
                                     ) : (
                                         <PendingImageCard key={result.id} />
                                     ),
@@ -654,7 +679,7 @@ function PendingImageCard() {
     );
 }
 
-function FailedImageCard({ error, onRetry }: { error: string; onRetry: () => void }) {
+function FailedImageCard({ error, downloadOnly, onRetry }: { error: string; downloadOnly: boolean; onRetry: () => void }) {
     const { t } = useTranslation();
     return (
         <div className="overflow-hidden rounded-lg border border-red-200 bg-red-50 dark:border-red-950 dark:bg-red-950/20">
@@ -666,7 +691,7 @@ function FailedImageCard({ error, onRetry }: { error: string; onRetry: () => voi
             </div>
             <div className="flex justify-end border-t border-red-200 p-3 dark:border-red-950">
                 <Button size="small" danger onClick={onRetry}>
-                    {t("workbench.retry")}
+                    {t(downloadOnly ? "imageWorkbench.retryDownload" : "workbench.retry")}
                 </Button>
             </div>
         </div>

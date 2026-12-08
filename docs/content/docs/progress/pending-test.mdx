@@ -5,6 +5,14 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+## Image delivery recovery
+
+- Local TypeScript checking, production build and 11 no-charge Chrome fixture checks have passed, including download-only recovery after HTTP 502. Production acceptance remains pending; no live generation was submitted.
+- Verify generation and editing request `b64_json` by default, including fixed-resolution models, and preview/save without an `image-content` request to the video domain. Explicit URL-format configuration remains supported.
+- Verify an HTTPS image result is downloaded without API credentials, cookies or Referer, decoded before preview is shown, and then saved locally. HTTP 502, invalid image bodies and IndexedDB write failures must show distinct outcomes.
+- Verify “Retry download (no new generation)” makes only another request for the existing image; no second paid generation is submitted. If local persistence fails, the already decoded image remains previewable and downloadable.
+- Recheck image reference upload, canvas generation, backup image asynchronous tasks, and unchanged video creation/polling/content download. No production-paid generation has been performed as part of the code change.
+
 ## v0.15.1 private compatibility upgrade
 
 - Verify the version modal reads `VERSION` and `CHANGELOG.md` from the private `hxly520/infinite-canvas` mainline; the plugin registry remains on the official `basketikun/infinite-canvas@plugins-dist`, and Canvas Agent's official NPM version check is unchanged.
