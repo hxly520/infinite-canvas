@@ -2,7 +2,6 @@ import localforage from "localforage";
 
 import { nanoid } from "nanoid";
 import i18n from "@/i18n";
-import { readImageMeta } from "@/lib/image-utils";
 
 export type UploadedImage = {
     url: string;
@@ -18,19 +17,59 @@ const imageLogStore = localforage.createInstance({ name: "infinite-canvas", stor
 const videoLogStore = localforage.createInstance({ name: "infinite-canvas", storeName: "video_generation_logs" });
 const objectUrls = new Map<string, string>();
 
-export async function uploadImage(input: string | Blob): Promise<UploadedImage> {
+async function readImageBlob(input: string | Blob) {
     let blob: Blob;
     if (typeof input === "string") {
-        const response = await fetch(input);
-        if (!response.ok) throw new Error("图片下载失败");
+        let response: Response;
+        try {
+            response = await fetch(input, { credentials: "omit", referrerPolicy: "no-referrer", signal: AbortSignal.timeout(60000) });
+        } catch {
+            throw new Error(i18n.t("imageWorkbench.downloadNetworkFailed"));
+        }
+        if (!response.ok) throw new Error(i18n.t("imageWorkbench.downloadHttpFailed", { status: response.status }));
         blob = await response.blob();
     } else {
         blob = input;
     }
+    if (!blob.size) throw new Error(i18n.t("imageWorkbench.invalidImageContent"));
+    return blob;
+}
+
+async function readBlobMeta(blob: Blob) {
+    const url = URL.createObjectURL(blob);
+    try {
+        return await new Promise<{ width: number; height: number; mimeType: string }>((resolve, reject) => {
+            const image = new Image();
+            const timer = setTimeout(() => finish(false), 30000);
+            const finish = (success: boolean) => {
+                clearTimeout(timer);
+                image.onload = null;
+                image.onerror = null;
+                if (success && image.naturalWidth && image.naturalHeight) resolve({ width: image.naturalWidth, height: image.naturalHeight, mimeType: blob.type || "image/png" });
+                else reject(new Error(i18n.t("imageWorkbench.invalidImageContent")));
+            };
+            image.onload = () => finish(true);
+            image.onerror = () => finish(false);
+            image.src = url;
+        });
+    } finally {
+        URL.revokeObjectURL(url);
+    }
+}
+
+/** Finish downloading and decoding before claiming that a generated image is previewable. */
+export async function prepareGeneratedImage(input: string) {
+    const blob = await readImageBlob(input);
+    const meta = await readBlobMeta(blob);
+    return { dataUrl: input.startsWith("data:image/") ? input : await blobToDataUrl(blob), ...meta, bytes: blob.size };
+}
+
+export async function uploadImage(input: string | Blob): Promise<UploadedImage> {
+    const blob = await readImageBlob(input);
+    const meta = await readBlobMeta(blob);
     const storageKey = `image:${nanoid()}`;
     const url = URL.createObjectURL(blob);
     try {
-        const meta = await readImageMeta(url);
         await store.setItem(storageKey, blob);
         objectUrls.set(storageKey, url);
         return { url, storageKey, width: meta.width, height: meta.height, bytes: blob.size, mimeType: blob.type || meta.mimeType };

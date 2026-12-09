@@ -7,7 +7,9 @@ import { imageToDataUrl } from "@/services/image-storage";
 import {
     boolConfig,
     buildSeedancePromptText,
-    isArkPlanBaseUrl,
+    isOfficialGrokVideoModel,
+    isOfficialSeedanceVideoConfig,
+    isOfficialVideoModelConfig,
     isMinimaxH3VideoModel,
     isSeedancePerSecondModel,
     isSeedanceVideoModel,
@@ -135,11 +137,15 @@ export async function createVideoGenerationTask(config: AiConfig, prompt: string
     const selectedModel = selectVideoModel(config);
     const requestConfig = resolveModelRequestConfig(config, selectedModel);
     const script = resolveModelScript(config, selectedModel);
-    if (script) return createPluginVideoTask(requestConfig, selectedModel, script, prompt, references, options);
+    if (!isOfficialVideoModelConfig(config, selectedModel)) throw new Error("当前仅启用官方 Seedance/Grok 视频任务接口；其他模型的私有适配已停用");
+    if (script) throw new Error("视频模型调用脚本不属于官方任务接口，已停用");
     assertVideoConfig(requestConfig, requestConfig.model);
-    const task = isArkPlanBaseUrl(requestConfig.baseUrl)
+    const task = isOfficialSeedanceVideoConfig(config, selectedModel)
         ? await createSeedanceTask(requestConfig, selectedModel, prompt, references, videoReferences, audioReferences, options)
-        : await createOpenAIVideoTask(requestConfig, selectedModel, prompt, references, videoReferences, audioReferences, options);
+        : isOfficialGrokVideoModel(selectedModel)
+            ? await createOpenAIVideoTask(requestConfig, selectedModel, prompt, references, videoReferences, audioReferences, options)
+            : null;
+    if (!task) throw new Error("当前视频模型没有可用的官方创建接口");
     return refreshVideoTaskWindow({ ...task, baseUrl: requestConfig.baseUrl }, requestConfig);
 }
 
@@ -418,7 +424,7 @@ async function buildOpenAIVideoPayload(config: AiConfig, model: string, prompt: 
             const duration = normalizeAllowedDuration(seconds, [4, 6, 8, 10, 12, 15], 6);
             payload.duration = imageUrls.length > 1 ? Math.min(duration, 10) : duration;
             payload.resolution = resolution === "480p" ? "480p" : "720p";
-            if (imageUrls.length) payload.reference_image_urls = imageUrls;
+            if (imageUrls.length) payload.reference_images = imageUrls.map((url) => ({ url, type: "image_url" }));
             if (videoUrls.length) payload.reference_videos = videoUrls;
             return payload;
         }
@@ -603,7 +609,7 @@ async function pollSeedanceTask(config: AiConfig, task: VideoGenerationTask, opt
         if (state.status === "succeeded") {
             const url = state.content?.video_url;
             if (!url) return { status: "failed", error: "Seedance 任务成功但没有返回视频 URL" };
-            return { status: "completed", result: await videoResultFromUrl(url, config, options) };
+            return { status: "completed", result: await videoResultFromSeedanceUrl(url, config, options) };
         }
         if (state.status === "failed" || state.status === "cancelled" || state.status === "expired") return { status: "failed", error: state.error?.message || `Seedance 视频生成${state.status === "expired" ? "超时" : "失败"}` };
         return { status: "pending" };
@@ -810,6 +816,32 @@ async function videoResultFromUrl(url: string, config: AiConfig, options?: Reque
     const target = resolveManagedVideoDownload(url, config);
     if (!target) throw new Error("视频接口返回了外部媒体地址，请通过支持媒体代理的中转站端点调用");
     return videoResultFromDownloadURL(target.url, config, target.withAuth, options);
+}
+
+async function videoResultFromSeedanceUrl(rawUrl: string, config: AiConfig, options?: RequestOptions): Promise<VideoGenerationResult> {
+    let target: URL;
+    try {
+        target = new URL(rawUrl, config.baseUrl);
+    } catch {
+        throw new Error("Seedance 返回了无效的视频地址");
+    }
+    if (target.protocol !== "https:" || target.username || target.password) throw new Error("Seedance 视频地址必须是安全的 HTTPS 地址");
+    try {
+        const response = await fetch(target.toString(), {
+            signal: options?.signal,
+            credentials: "omit",
+            referrerPolicy: "no-referrer",
+        });
+        if (!response.ok) throw new Error(`视频下载失败（HTTP ${response.status}）`);
+        const finalUrl = new URL(response.url || target.toString());
+        if (finalUrl.protocol !== "https:" || finalUrl.username || finalUrl.password) throw new Error("视频下载重定向到了不安全地址");
+        const blob = await response.blob();
+        await assertVideoBlob(blob);
+        return { blob };
+    } catch (error) {
+        if (isRequestCanceled(error, options?.signal)) throw error;
+        throw new VideoGenerationPollRequestError(error instanceof Error ? error.message : "视频下载失败", isRetryableVideoError(error));
+    }
 }
 
 async function videoResultFromContentPath(config: AiConfig, contentPathBase: string, taskId: string, options?: RequestOptions): Promise<VideoGenerationResult> {

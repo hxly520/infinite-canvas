@@ -5,14 +5,22 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
-## v0.15.1 private compatibility upgrade
+## Image delivery recovery
+
+- Local TypeScript checking, production build and 11 no-charge Chrome fixture checks have passed, including download-only recovery after HTTP 502. Production acceptance remains pending; no live generation was submitted.
+- Verify generation and editing always request `b64_json`, including fixed-resolution models, and preview/save without an `image-content` request to the video domain. Legacy URL/async preferences must not alter the request path.
+- Verify an HTTPS image result is downloaded without API credentials, cookies or Referer, decoded before preview is shown, and then saved locally. HTTP 502, invalid image bodies and IndexedDB write failures must show distinct outcomes.
+- Verify “Retry download (no new generation)” makes only another request for the existing image; no second paid generation is submitted. If local persistence fails, the already decoded image remains previewable and downloadable.
+- Use no-charge video fixtures: Seedance calls the official content-task route, Grok calls official `/v1/videos`; MiniMax, Omni, Sora, Veo, unknown models, and video plugins are blocked in UI/service with zero create requests. No production-paid video task was submitted.
+
+## v0.15.1 private compatibility upgrade (historical; image requests are now synchronous only)
 
 - Verify the version modal reads `VERSION` and `CHANGELOG.md` from the private `hxly520/infinite-canvas` mainline; the plugin registry remains on the official `basketikun/infinite-canvas@plugins-dist`, and Canvas Agent's official NPM version check is unchanged.
 - Verify legacy batch-image canvases migrate to one multi-image node without losing the primary image or external connections.
-- Verify 52Token Image2 sync/manual-async generation, editing, managed media download, and local persistence.
-- Verify backup OpenAI Images async generation/editing polls every five seconds for at least 30 minutes, always reuses the original task ID, and leaves the primary Image2 request contract unchanged.
-- Verify Seedance, Grok, Omni, Sora, and Veo create/poll/resume flows create each paid task only once.
-- Verify the unified JSON video contract sends one `POST /v1/videos` for Seedance, Grok, Omni, Sora, Veo, unknown video models, and `minimax-h3-2k`; subsequent requests are only task polling or content download. Confirm standard `reference_*` fields and paired first/last-frame behavior.
+- Earlier release record: 52Token Image2 sync/manual-async generation, editing, managed media download, and local persistence. Current source keeps only synchronous generation/editing.
+- Earlier release record: backup OpenAI Images async generation/editing polling. Current source removes asynchronous submission and polling; all OpenAI Images channels use the standard synchronous endpoints.
+- Verify official Seedance create/query and HTTPS download without credentials; Grok create/query/official `/content` download submits only once and polls the same task. Sub2API remains responsible for confirming eligible Grok upstream groups.
+- Verify unsupported video models/plugins fail before any request; old local history and persisted media remain readable, and no local data is cleared.
 - Verify seven official Image Prompts sources plus the private `xianyu110/awesome-gptimage2` dynamic source remain independently configurable; the private nested feed must still filter empty, image-less, and duplicate entries.
 
 The current release needs manual verification in these areas:
