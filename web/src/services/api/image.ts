@@ -12,6 +12,20 @@ import type { ReferenceImage } from "@/types/image";
 
 const apiText = (key: string, options?: Record<string, unknown>) => i18n.t(`apiErrors.${key}`, options);
 
+export class AcceptedImageResponseError extends Error {
+    readonly accepted = true;
+    readonly retryable = false;
+
+    constructor(message: string) {
+        super(message);
+        this.name = "AcceptedImageResponseError";
+    }
+}
+
+export function isImageRequestRetryable(error: unknown) {
+    return !(error instanceof AcceptedImageResponseError);
+}
+
 export type AiTextMessage = {
     role: "system" | "user" | "assistant";
     content: string | Array<{ type: "text"; text: string } | { type: "image_url"; image_url: { url: string } }>;
@@ -82,14 +96,6 @@ type ImageApiResponse = {
     code?: number;
     msg?: string;
 };
-type ImageTaskResponse = ImageApiResponse & {
-    id?: string;
-    task_id?: string;
-    taskId?: string;
-    status?: string;
-    result?: ImageApiResponse;
-    response?: ImageApiResponse;
-};
 type GeminiPart = {
     text?: string;
     inlineData?: { mimeType?: string; data?: string };
@@ -109,7 +115,6 @@ type GeminiPayload = {
 };
 type GeminiStreamState = { buffer: string; text: string; toolCalls: ResponseToolCall[]; error?: string };
 type RequestOptions = { signal?: AbortSignal };
-type OpenAIImageTaskEndpoint = "generations" | "edits";
 
 const QUALITY_BASE: Record<string, number> = {
     low: 1024,
@@ -130,8 +135,6 @@ const IMAGE_MAX_PIXELS = 8294400;
 const IMAGE_MAX_EDGE = 3840;
 const IMAGE_MAX_RATIO = 3;
 const IMAGE_OUTPUT_FORMAT = "png";
-const DEFAULT_IMAGE_POLL_INTERVAL_MS = 5000;
-const DEFAULT_IMAGE_POLL_TIMEOUT_MS = 1800000;
 const FIXED_IMAGE_RATIOS = ["1:1", "4:3", "3:4", "16:9", "9:16"] as const;
 
 const GEMINI_SUPPORTED_RATIOS = ["1:1", "1:4", "1:8", "2:3", "3:2", "3:4", "4:1", "4:3", "4:5", "5:4", "8:1", "9:16", "16:9", "21:9"];
@@ -296,13 +299,20 @@ function resolveImageResultUrl(value: string, config: AiConfig) {
     const raw = value.trim();
     if (raw.startsWith("data:image/")) return raw;
     if (!raw || raw.startsWith("//")) throw new Error("图片接口返回了无效媒体地址");
+    let gateway: URL;
+    let target: URL;
     try {
-        const gateway = new URL(config.baseUrl.trim());
-        const target = new URL(raw, gateway.origin);
-        if (!target.username && !target.password && (target.protocol === "https:" || (target.protocol === "http:" && target.origin === gateway.origin))) return target.toString();
+        gateway = new URL(config.baseUrl.trim());
+        target = new URL(raw, gateway.origin);
     } catch {
-        // Fall through to a user-safe media policy error.
+        throw new Error("图片接口返回了无效或不安全的图片地址");
     }
+    // Keep this check outside the URL parsing catch so the specific policy
+    // message isn't replaced by the generic invalid-media error.
+    if (target.hostname.toLowerCase() === "video.52token.org" && /^\/v1\/image-content(?:\/|$)/i.test(target.pathname)) {
+        throw new Error(apiText("videoImageContentDisabled"));
+    }
+    if (!target.username && !target.password && (target.protocol === "https:" || (target.protocol === "http:" && target.origin === gateway.origin))) return target.toString();
     throw new Error("图片接口返回了无效或不安全的图片地址");
 }
 
@@ -327,54 +337,22 @@ function parseImagePayload(payload: ImageApiResponse, config: AiConfig) {
     return images;
 }
 
-function imagePayloadHasImages(payload: ImageApiResponse) {
-    return imagePayloadItems(payload).some((item) => Boolean(resolveImageDataUrl(item)));
-}
-
-function resolveTaskPayload(payload: ImageTaskResponse) {
-    if (payload.result && imagePayloadHasImages(payload.result)) return payload.result;
-    if (payload.response && imagePayloadHasImages(payload.response)) return payload.response;
-    return payload;
-}
-
-function imageTaskId(payload: ImageTaskResponse) {
-    return stringValue(payload.id) || stringValue(payload.task_id) || stringValue(payload.taskId);
-}
-
-function imageTaskStatus(payload: ImageTaskResponse) {
-    return String(payload.status || "").trim().toLowerCase();
-}
-
-async function parseCreatedImageTask(config: AiConfig, payload: ImageTaskResponse, endpoint: OpenAIImageTaskEndpoint, options?: RequestOptions) {
-    const result = resolveTaskPayload(payload);
-    if (imagePayloadHasImages(result)) return parseImagePayload(result, config);
-    const taskId = imageTaskId(payload);
-    if (!taskId) return parseImagePayload(result, config);
-    return pollImageTask(config, endpoint, taskId, options);
-}
-
-async function pollImageTask(config: AiConfig, endpoint: OpenAIImageTaskEndpoint, taskId: string, options?: RequestOptions) {
-    const interval = boundedNumber(config.imagePollIntervalMs, DEFAULT_IMAGE_POLL_INTERVAL_MS, 1000, 30000);
-    const deadline = Date.now() + boundedNumber(config.imagePollTimeoutMs, DEFAULT_IMAGE_POLL_TIMEOUT_MS, 10000, 1800000);
-    while (Date.now() <= deadline) {
-        if (options?.signal?.aborted) throw new DOMException("Aborted", "AbortError");
-        const payload = (await axios.get<ImageTaskResponse>(aiApiUrl(config, `/images/${endpoint}/${encodeURIComponent(taskId)}`), { headers: aiHeaders(config), signal: options?.signal })).data;
-        const result = resolveTaskPayload(payload);
-        if (imagePayloadHasImages(result)) return parseImagePayload(result, config);
-        const status = imageTaskStatus(payload);
-        if (["failed", "error", "cancelled", "canceled", "expired"].includes(status)) throw new Error(payload.msg || payload.error?.message || `异步生图任务失败（${status}）`);
-        await delay(interval, options?.signal);
+function parseAcceptedImagePayload(payload: ImageApiResponse, config: AiConfig) {
+    try {
+        return parseImagePayload(payload, config);
+    } catch (error) {
+        throw new AcceptedImageResponseError(readAxiosError(error, apiText("requestFailed")));
     }
-    throw new Error("异步生图任务轮询超时");
 }
 
-function boundedNumber(value: string | undefined, fallback: number, min: number, max: number) {
-    const number = Math.floor(Number(value));
-    return Number.isFinite(number) ? Math.max(min, Math.min(max, number)) : fallback;
+function asImageRequestError(error: unknown, fallback: string) {
+    return error instanceof AcceptedImageResponseError ? error : new Error(readAxiosError(error, fallback));
 }
 
-function imageResponseFormat(config: AiConfig) {
-    return config.imageResponseFormat === "url" ? "url" : "b64_json";
+function imageResponseFormat() {
+    // Always request image bytes in the generation response. This avoids making
+    // image display/download depend on a provider-specific media proxy URL.
+    return "b64_json" as const;
 }
 
 function fixedImageAspectRatio(size: string) {
@@ -388,14 +366,6 @@ function fixedImageAspectRatio(size: string) {
         const [width, height] = candidate.split(":").map(Number);
         return Math.abs(ratio - width / height) < 0.02;
     }) || (() => { throw new Error("当前固定档位模型仅支持 1:1、4:3、3:4、16:9 或 9:16 画幅"); })();
-}
-
-function delay(ms: number, signal?: AbortSignal) {
-    return new Promise<void>((resolve, reject) => {
-        if (signal?.aborted) return reject(new DOMException("Aborted", "AbortError"));
-        const timer = setTimeout(resolve, ms);
-        signal?.addEventListener("abort", () => { clearTimeout(timer); reject(new DOMException("Aborted", "AbortError")); }, { once: true });
-    });
 }
 
 function readApiErrorMessage(value: unknown): string {
@@ -808,7 +778,12 @@ function parseGeminiToolResponse(payload: GeminiPayload): ToolResponseResult {
 
 async function requestGeminiImages(config: AiConfig, prompt: string, references: ReferenceImage[], count: number, options?: RequestOptions) {
     const requests = Array.from({ length: count }, () => requestGeminiImagesOnce(config, prompt, references, options));
-    return (await Promise.all(requests)).flat();
+    const results = await Promise.allSettled(requests);
+    const acceptedFailure = results.find((result) => result.status === "rejected" && result.reason instanceof AcceptedImageResponseError);
+    if (acceptedFailure?.status === "rejected") throw acceptedFailure.reason;
+    const failure = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
+    if (failure) throw failure.reason;
+    return results.flatMap((result) => (result.status === "fulfilled" ? result.value : []));
 }
 
 async function requestGeminiImagesOnce(config: AiConfig, prompt: string, references: ReferenceImage[], options?: RequestOptions) {
@@ -824,7 +799,11 @@ async function requestGeminiImagesOnce(config: AiConfig, prompt: string, referen
         },
         { headers: geminiHeaders(config), signal: options?.signal },
     );
-    return parseGeminiImagePayload(response.data);
+    try {
+        return parseGeminiImagePayload(response.data);
+    } catch (error) {
+        throw new AcceptedImageResponseError(readAxiosError(error, apiText("requestFailed")));
+    }
 }
 
 function parseGeminiImagePayload(payload: GeminiPayload) {
@@ -871,22 +850,20 @@ export async function requestGeneration(config: AiConfig, prompt: string, option
         try {
             return await requestGeminiImages(requestConfig, prompt, [], n, options);
         } catch (error) {
-            throw new Error(readAxiosError(error, apiText("requestFailed")));
+            throw asImageRequestError(error, apiText("requestFailed"));
         }
     }
     const quality = normalizeQuality(config.quality);
     const requestSize = fixedTier ? undefined : resolveRequestSize(quality, config.size);
     const background = normalizeBackground(config.background);
-    const responseFormat = imageResponseFormat(requestConfig);
-    const asyncMode = requestConfig.imageDispatchMode === "async";
+    const responseFormat = imageResponseFormat();
     try {
-        const response = await axios.post<ImageTaskResponse>(
+        const response = await axios.post<ImageApiResponse>(
             aiApiUrl(requestConfig, "/images/generations"),
             {
                 model: requestConfig.model,
                 prompt: withSystemPrompt(requestConfig, prompt),
                 n,
-                ...(asyncMode ? { async: true } : {}),
                 ...(fixedTier ? { image_size: fixedTier, aspect_ratio: fixedImageAspectRatio(config.size) } : {}),
                 ...(!fixedTier && quality ? { quality } : {}),
                 ...(requestSize ? { size: requestSize } : {}),
@@ -895,13 +872,13 @@ export async function requestGeneration(config: AiConfig, prompt: string, option
                 ...(responseFormat === "b64_json" ? { output_format: IMAGE_OUTPUT_FORMAT } : {}),
             },
             {
-                headers: { ...aiHeaders(requestConfig, "application/json"), ...(asyncMode ? { "Idempotency-Key": `image-${nanoid()}` } : {}) },
+                headers: aiHeaders(requestConfig, "application/json"),
                 signal: options?.signal,
             },
         );
-        return await parseCreatedImageTask(requestConfig, response.data, "generations", options);
+        return parseAcceptedImagePayload(response.data, requestConfig);
     } catch (error) {
-        throw new Error(readAxiosError(error, apiText("requestFailed")));
+        throw asImageRequestError(error, apiText("requestFailed"));
     }
 }
 
@@ -936,7 +913,7 @@ export async function requestEdit(config: AiConfig, prompt: string, references: 
         try {
             return await requestGeminiImages(requestConfig, requestPrompt, references, n, options);
         } catch (error) {
-            throw new Error(readAxiosError(error, apiText("requestFailed")));
+            throw asImageRequestError(error, apiText("requestFailed"));
         }
     }
 
@@ -953,8 +930,8 @@ export async function requestEdit(config: AiConfig, prompt: string, references: 
                     model: requestConfig.model,
                     prompt: withSystemPrompt(requestConfig, requestPrompt),
                     n,
-                    response_format: imageResponseFormat(requestConfig),
-                    ...(imageResponseFormat(requestConfig) === "b64_json" ? { output_format: IMAGE_OUTPUT_FORMAT } : {}),
+                    response_format: imageResponseFormat(),
+                    output_format: IMAGE_OUTPUT_FORMAT,
                     image: refs,
                     ...(quality ? { quality } : {}),
                     ...(requestSize ? { size: requestSize } : {}),
@@ -965,9 +942,9 @@ export async function requestEdit(config: AiConfig, prompt: string, references: 
                     signal: options?.signal,
                 },
             );
-            return parseImagePayload(response.data, requestConfig);
+            return parseAcceptedImagePayload(response.data, requestConfig);
         } catch (error) {
-            throw new Error(readAxiosError(error, apiText("requestFailed")));
+            throw asImageRequestError(error, apiText("requestFailed"));
         }
     }
 
@@ -978,7 +955,7 @@ export async function requestEdit(config: AiConfig, prompt: string, references: 
     formData.set("model", requestConfig.model);
     formData.set("prompt", withSystemPrompt(requestConfig, requestPrompt));
     formData.set("n", String(n));
-    const responseFormat = imageResponseFormat(requestConfig);
+    const responseFormat = imageResponseFormat();
     formData.set("response_format", responseFormat);
     if (responseFormat === "b64_json") formData.set("output_format", IMAGE_OUTPUT_FORMAT);
     if (fixedTier) {
@@ -988,8 +965,6 @@ export async function requestEdit(config: AiConfig, prompt: string, references: 
         const aspectRatio = fixedImageAspectRatio(config.size);
         if (aspectRatio) formData.set("aspect_ratio", aspectRatio);
     }
-    const asyncMode = requestConfig.imageDispatchMode === "async";
-    if (asyncMode) formData.set("async", "true");
     if (quality) {
         formData.set("quality", quality);
     }
@@ -1004,10 +979,10 @@ export async function requestEdit(config: AiConfig, prompt: string, references: 
     if (mask) formData.set("mask", dataUrlToFile(mask));
 
     try {
-        const response = await axios.post<ImageTaskResponse>(aiApiUrl(requestConfig, "/images/edits"), formData, { headers: { ...aiHeaders(requestConfig), ...(asyncMode ? { "Idempotency-Key": `image-edit-${nanoid()}` } : {}) }, signal: options?.signal });
-        return await parseCreatedImageTask(requestConfig, response.data, "edits", options);
+        const response = await axios.post<ImageApiResponse>(aiApiUrl(requestConfig, "/images/edits"), formData, { headers: aiHeaders(requestConfig), signal: options?.signal });
+        return parseAcceptedImagePayload(response.data, requestConfig);
     } catch (error) {
-        throw new Error(readAxiosError(error, apiText("requestFailed")));
+        throw asImageRequestError(error, apiText("requestFailed"));
     }
 }
 

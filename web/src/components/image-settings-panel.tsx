@@ -13,10 +13,6 @@ const qualityOptions = [
     { value: "medium", labelKey: "medium" },
     { value: "low", labelKey: "low" },
 ];
-const dispatchOptions = [
-    { value: "sync", labelKey: "sync", hintKey: "syncHint" },
-    { value: "async", labelKey: "async", hintKey: "asyncHint" },
-] as const;
 const DIMENSION_STEP = 16;
 
 const aspectOptions = [
@@ -38,7 +34,7 @@ const aspectOptions = [
 export const imageQualityOptions = qualityOptions.map((item) => ({ value: item.value, get label() { return i18n.t(`settingsPanels.common.${item.labelKey}`); } }));
 export const imageAspectOptions = aspectOptions.map((item) => ({ value: item.size || item.value, label: item.label }));
 
-type ImageSettingsKey = "quality" | "size" | "count" | "background" | "imageDispatchMode" | "imageConcurrency";
+type ImageSettingsKey = "quality" | "size" | "count" | "background" | "imageConcurrency";
 
 type ImageSettingsPanelProps = {
     config: AiConfig;
@@ -167,15 +163,8 @@ export function ImageSettingsPanel({ config, onConfigChange, theme, showTitle = 
                 </div>
                 {showAdvancedControls ? (
                     <>
-                        <div className="space-y-2.5">
-                            <SettingTitle color={theme.node.muted}>{t("settingsPanels.image.dispatchMode")}</SettingTitle>
-                            <div className="grid grid-cols-2 gap-2.5">
-                                {dispatchOptions.map((item) => (
-                                    <OptionPill key={item.value} selected={(config.imageDispatchMode || "sync") === item.value} theme={theme} title={t(`settingsPanels.image.dispatchModes.${item.hintKey}`)} onClick={() => onConfigChange("imageDispatchMode", item.value)}>
-                                        {t(`settingsPanels.image.dispatchModes.${item.labelKey}`)}
-                                    </OptionPill>
-                                ))}
-                            </div>
+                        <div className="rounded-xl border px-3 py-2 text-xs leading-relaxed" style={{ borderColor: theme.node.stroke, color: theme.node.muted }}>
+                            {t("settingsPanels.image.syncOnlyHint")}
                         </div>
                         <div className="space-y-2.5">
                             <SettingTitle color={theme.node.muted}>{t("settingsPanels.image.concurrency")}</SettingTitle>

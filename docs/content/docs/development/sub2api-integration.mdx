@@ -20,9 +20,9 @@ description: 52Token 工作台的图片、视频、画布和媒体任务适配�
 
 私有分支只在接口适配和媒体交付层增加能力：
 
-- OpenAI Images 同步/手动异步、图片编辑和 Gemini native 生图。
-- OpenAI 风格统一视频任务创建、查询和内容下载。
-- Seedance、Grok、Omni、Sora、Veo 请求字段和参考素材限制适配。
+- OpenAI Images 同步生图、图片编辑和 Gemini native 生图。
+- 官方 Seedance content-task 与 Grok `/v1/videos` 视频任务适配。
+- MiniMax、Omni、Sora、Veo、未知模型和视频插件等私有通用视频创建链路停用；保留已保存的本地历史和媒体文件。
 - 画布拉线传递多张图片、参考视频和参考音频。
 - 生成结果下载为 Blob 后保存到浏览器本地，避免预览直接依赖外部媒体 URL。
 - 长任务保存公开任务 ID，可继续查询同一个任务，不重新创建。
@@ -37,7 +37,7 @@ description: 52Token 工作台的图片、视频、画布和媒体任务适配�
 
 - `baseUrl`、`apiKey`、当前模型和各能力默认模型。
 - OpenAI/Gemini 请求格式。
-- 图片同步/异步模式、返回格式和轮询参数。
+- 历史图片异步/返回格式配置字段仅用于迁移兼容；当前请求固定使用同步模式和 `b64_json`，不执行图片任务轮询。
 - 视频时长、比例、清晰度、音频、参考模式和模型级覆盖。
 
 AI 配置持久化在浏览器本地。前端不能把 API Key 写进仓库、服务端日志、URL query、画布导出文件或公开错误信息。
@@ -64,20 +64,15 @@ AI 配置持久化在浏览器本地。前端不能把 API Key 写进仓库、�
 | --- | --- | --- |
 | 文生图 | `POST /v1/images/generations` | JSON |
 | 图片编辑/图生图 | `POST /v1/images/edits` | multipart |
-| 异步生成查询 | `GET /v1/images/generations/{task_id}` | JSON |
-| 异步编辑查询 | `GET /v1/images/edits/{task_id}` | JSON |
 
 行为约束：
 
-1. 默认使用显式同步模式。
-2. 只有用户选择异步时才发送 `async=true`，并带唯一 `Idempotency-Key`。
-3. 同步错误不得自动切成异步重提；创建响应已有任务 ID时只轮询该任务。
-4. 固定清晰度模型传 `image_size` 和可选 `aspect_ratio`；普通模型传 `size`、`quality`；两类都遵循配置中的 `response_format`，默认 `b64_json`，不能强制固定档位模型返回 URL。
-5. 解析器兼容 `data`、`images`、`output`、`results` 以及嵌套 `result/response`，支持 URL、base64 和常见字段别名。
-6. 图片数据优先直接使用标准 Base64；上游只返回 URL 时接收 HTTPS 地址或同源 HTTP 地址，不强制改写或依赖 `video.52token.org`。下载不携带 API Key、Cookie 和页面 Referer，下载后需验证实际可解码。视频代理规则不因此改变。
-7. 备用 OpenAI Images 异步任务默认每 5 秒查询一次，客户端等待窗口至少 30 分钟；查询只复用创建响应里的任务 ID，不得因暂时排队或查询失败重新创建收费任务。
+1. 图片只使用标准同步 Images API；不发送 `async=true`、`Idempotency-Key`，也不轮询任务查询接口。
+2. 固定清晰度模型传 `image_size` 和可选 `aspect_ratio`；普通模型传 `size`、`quality`；生成和编辑统一请求 `response_format=b64_json` 与 PNG 输出。
+3. 解析器兼容 `data`、`images`、`output`、`results` 以及嵌套 `result/response`，支持 Base64 和常见字段别名；若兼容上游仍返回 HTTPS 图片 URL，则不携带 API Key、Cookie 和页面 Referer 下载，并验证实际图片内容。
+4. 请求失败不自动重提收费生图请求。若上游已返回图片而后续下载/解码/本地保存失败，只能复用该图片结果进行交付恢复，不得重新创建生成请求。
 
-`52token-image2 / gpt-image-2` 主生图仍沿用原有同步或用户手动选择异步的调用链。本节的统一异步等待策略只影响备用 OpenAI Images 渠道，不改变主生图端点、字段和调度方式。URL 或 data URI 参考素材可由平台兼容层归一化；浏览器本地文件和蒙版继续使用 `POST /v1/images/edits` multipart 上传。
+`52token-image2 / gpt-image-2` 与备用 OpenAI Images 渠道均使用相同的同步创建/编辑接口；本地参考文件和蒙版继续使用 `POST /v1/images/edits` multipart 上传。历史配置中的异步选项会迁移为同步，界面不再提供异步开关。
 
 ### 3.2 Gemini native 生图
 
@@ -95,24 +90,29 @@ AI 配置持久化在浏览器本地。前端不能把 API Key 写进仓库、�
 
 主要入口：`web/src/services/api/video.ts`。
 
-52Token 默认使用统一视频任务接口：
+当前仅保留官方支持的视频路径：
 
 ```text
+Grok:
 POST /v1/videos
 GET  /v1/videos/{task_id}
 GET  /v1/videos/{task_id}/content
+
+Seedance:
+POST /v1/contents/generations/tasks
+GET  /v1/contents/generations/tasks/{task_id}
 ```
 
-所有 OpenAI 兼容视频模型（包括未知模型名）都从这组三个路径进入；模型名只决定前端参数校验和字段归一化，不再回退到旧的通用 multipart 创建协议。参考素材优先使用统一 JSON 字段 `reference_image_urls`、`reference_videos`、`reference_audios`。服务端仍兼容 `image_url`、`image_urls`、`images`、`video_url` 等历史别名，但工作台不主动生成这些别名。
+Grok 使用官方 `/v1/videos` 路由，是否有可用上游分组由 Sub2API 服务端按账号/分组能力校验；工作台不根据模型名或 channel 标签自行断言上游平台。Grok 图片参考使用官方 `reference_images: [{url, type: "image_url"}]` 格式。Seedance 使用官方 content-task 请求结构。其他视频模型、未知模型及调用脚本不再发送私有通用创建请求，避免回退到仅靠模型名猜测的接口。
 
 工作流：
 
-1. `createVideoGenerationTask` 根据当前节点模型和模型级配置选择适配器。
-2. `buildOpenAIVideoPayload` 把画布上游的图片、视频和音频按模型转换成 JSON 或 multipart 字段。
-3. 创建请求带唯一 `Idempotency-Key`，成功后立即通过 `onTaskChange` 保存公开任务 ID和轮询参数。
+1. `createVideoGenerationTask` 只允许官方 Seedance 或 Grok 适配器，并根据任务路径组装对应请求。
+2. Seedance 参考图/音视频使用官方 `content` 数组；Grok 图片参考使用 `reference_images`，模型参数按官方 `/v1/videos` 契约发送。
+3. 创建请求带唯一 `Idempotency-Key`，成功后立即保存公开任务 ID 和轮询参数。
 4. `waitForVideoGenerationTask` 默认每 5 秒查询，最长 360 次；临时查询错误只重试查询，不重建任务。
-5. 到达前端查询窗口后抛出“查询已暂停”，用户继续查询时复用原任务。
-6. 完成后只通过 `/content` 或平台媒体代理地址下载为 Blob，验证确实是可播放视频，再写入本地素材和节点。
+5. 到达前端查询窗口后暂停；用户继续查询时复用原任务。
+6. Grok 通过官方 `/content` 下载；Seedance 仅接受安全 HTTPS 地址并以无凭据、无 Referer 的请求下载。内容校验通过后再写入本地素材和节点。
 
 `requestVideoGeneration` 接收已有 `task` 时必须走恢复分支。任何 UI“继续查询”按钮都只能传回该任务，不能再次调用创建接口。
 
@@ -131,32 +131,28 @@ GET  /v1/videos/{task_id}/content
 
 | 模型族 | 图片 | 视频 | 音频 | 特殊规则 |
 | --- | ---: | ---: | ---: | --- |
-| Seedance 标准 | 4 | 3 | 1 | 参考视频/音频需至少一张图；首尾帧必须成对且不能混用其他素材 |
-| Seedance 固定分辨率 | 9 | 3 | 3 | 时长必填；模型后缀决定分辨率；其他规则同标准模型 |
-| MiniMax H3 2K | 5 | 0 | 3 | 固定 `2k`；时长 5-15 秒；音频总时长不超过 15 秒；首尾帧需正好两张图且不能混用音频 |
-| Grok | 7 | 1 | 0 | 不支持首尾帧；Grok 1.5 单独要求恰好一张图 |
-| Omni Fast | 5 | 0 | 0 | 多图使用 multipart；首尾帧模式最多两张 |
-| Omni V2V | 0 | 1 | 0 | 必须一个视频且不超过 5MB |
-| Sora | 1 | 0 | 0 | 图片按首帧模式传递 |
-| Veo | 2-3 | 0 | 0 | 标准模型为 frame，`ref` 模型为 image |
+| Seedance | 9 | 3 | 3 | 官方 content-task 路径；按模型字段执行参考素材限制 |
+| Grok | 7 | 1 | 0 | 官方 `/v1/videos` 路径；是否可用由 Sub2API 上游分组能力校验 |
+
+其他历史模型族的 UI 适配代码不代表当前可创建；新任务创建由服务层 allowlist 强制约束。
 
 直接 API 常用 HTTPS URL。用户从画布连接本地素材时，适配层负责读取 IndexedDB/Blob 并转换；组件层不应自行拼请求字段。
 
 ## 6. 媒体 URL 和安全边界
 
-- API Base URL负责模型列表、图片创建/编辑、视频创建/查询和鉴权。
-- 图片默认使用 Base64；仅返回 URL 时可使用接口返回的 HTTPS 图片地址，不强制依赖视频媒体域名。视频完成后的媒体 URL继续只使用允许的平台代理路径。
+- API Base URL负责模型列表、图片创建/编辑、官方视频创建/查询和鉴权。
+- 图片默认使用 Base64；仅返回 URL 时可使用接口返回的 HTTPS 图片地址，不强制依赖视频媒体域名。Grok 使用官方 content 代理；Seedance 返回的 HTTPS 媒体下载不附带 API Key、Cookie 或 Referer。
 - 视频校验前不写入素材库；HTML/JSON 错误页不能当作视频 Blob 保存。
 - 客户端不解密代理令牌、不猜测供应商任务 ID、不请求账号 Base URL，也不向图片下载地址发送原始认证头。图片 URL 模式可能在 Network 中显示接口返回的图片地址；要求隐藏该地址时应在 Sub2API 开启官方 URL→Base64 回填，不应恢复图片强制视频代理。
-- 视频禁止添加“平台代理失败后直接使用外部 URL”的 fallback；图片直接接收标准 API 结果，不通过视频代理错误重放生成任务。
+- 非官方通用视频创建路径不得被开启；Grok/Seedance 创建失败不回退到其他供应商协议，也不重放生成任务。图片直接接收标准 API 结果，不通过视频代理错误重放生成任务。
 
 ## 7. 不可破坏清单
 
 - 默认主题、布局、节点和画布交互沿用原项目，不为接口适配重做视觉系统。
-- 文生图、图生图、图片编辑、文生视频、图生视频和画布拉线均使用同一配置与服务层。
+- 文生图、图生图和图片编辑继续沿用原服务层；视频新建仅允许官方 Seedance/Grok 路径。
 - 节点显式模型不被历史全局模型覆盖。
-- 图片默认同步，异步只能手动选择；失败不自动换模式重提。
-- 视频创建只执行一次；轮询错误、暂停、页面恢复和继续查询不重复创建或扣费。
+- 图片固定走官方同步接口；失败不自动切换模式或重提。
+- 官方视频创建只执行一次；轮询错误、暂停、页面恢复和继续查询不重复创建或扣费。非官方通用视频适配器不可新建任务。
 - 多参考素材不在组件层截断；只按模型限制在适配层校验。
 - 生成图片和视频保存在浏览器本地并可直接预览。
 - API Key 只保存在浏览器本地，不进入仓库、导出数据、URL或日志。
@@ -197,7 +193,7 @@ bun run build
 
 实际脚本以当前 `package.json` 为准。至少补充以下浏览器回归：
 
-1. 图片页同步生成、手动异步、图片编辑、多图、本地预览和刷新恢复。
+1. 图片页文生图/编辑均只发一次同步创建请求；确认请求不带 `async=true`、不轮询任务端点，生成失败不自动重提，结果交付失败只重用已返回图片；检查 Base64 解码、预览、本地保存和刷新恢复。
 2. 视频页创建、长轮询、暂停后继续、下载、播放和刷新恢复。
 3. 画布文本到图片、图片到图片、文本到视频、单图/多图到视频、视频/音频到视频。
 4. 桌面和移动端配置弹窗、模型下拉、素材预览、进度和错误状态无重叠。

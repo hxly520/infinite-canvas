@@ -16,7 +16,8 @@ import { modelOptionLabel, modelOptionName, useConfigStore, useEffectiveConfig, 
 import { useThemeStore } from "@/stores/use-theme-store";
 import { nanoid } from "nanoid";
 import { formatBytes, formatDuration } from "@/lib/image-utils";
-import { requestEdit, requestGeneration } from "@/services/api/image";
+import { isImageRequestRetryable, requestEdit, requestGeneration } from "@/services/api/image";
+import { canRetryImageResult, retryImageResult } from "@/services/api/image-retry";
 import { deleteStoredImages, getImageBlob, prepareGeneratedImage, resolveImageUrl, uploadImage } from "@/services/image-storage";
 import { useAssetStore } from "@/stores/use-asset-store";
 import { useWorkbenchAgentStore } from "@/stores/use-workbench-agent-store";
@@ -39,6 +40,7 @@ type GenerationResult = {
     status: "pending" | "success" | "failed";
     image?: GeneratedImage;
     deliveryImage?: { id: string; dataUrl: string };
+    retryable?: boolean;
     error?: string;
 };
 
@@ -62,7 +64,7 @@ type GenerationLog = {
     thumbnails: string[];
 };
 
-type GenerationLogConfig = Pick<AiConfig, "model" | "imageModel" | "quality" | "size" | "count" | "imageDispatchMode" | "imageConcurrency">;
+type GenerationLogConfig = Pick<AiConfig, "model" | "imageModel" | "quality" | "size" | "count" | "imageConcurrency">;
 
 type UpdateAiConfig = <K extends keyof AiConfig>(key: K, value: AiConfig[K]) => void;
 
@@ -102,6 +104,7 @@ export default function ImagePage() {
     const updateAgentTask = useWorkbenchAgentStore((state) => state.updateTask);
     const processedCommandRef = useRef(0);
     const agentTaskIdRef = useRef<string | undefined>(undefined);
+    const runningRef = useRef(false);
 
     const model = effectiveConfig.imageModel || effectiveConfig.model;
     const canGenerate = Boolean(prompt.trim());
@@ -150,6 +153,12 @@ export default function ImagePage() {
     };
 
     const generate = async () => {
+        if (runningRef.current) {
+            const pendingAgentTaskId = agentTaskIdRef.current;
+            agentTaskIdRef.current = undefined;
+            if (pendingAgentTaskId) updateAgentTask(pendingAgentTaskId, { status: "failed", error: t("imageWorkbench.busy") });
+            return;
+        }
         const agentTaskId = agentTaskIdRef.current;
         agentTaskIdRef.current = undefined;
         const text = prompt.trim();
@@ -171,6 +180,7 @@ export default function ImagePage() {
             return;
         }
 
+        runningRef.current = true;
         setElapsedMs(0);
         setRunning(true);
         if (agentTaskId) updateAgentTask(agentTaskId, { status: "running", error: undefined });
@@ -179,15 +189,14 @@ export default function ImagePage() {
         const batchStartedAt = performance.now();
         setStartedAt(batchStartedAt);
 
-        const result = await runWithConcurrency(generationCount, readImageConcurrency(snapshot.config.imageConcurrency), (index) => runGenerationSlot(index, snapshot));
-        const successImages = result.filter((item): item is PromiseFulfilledResult<GeneratedImage> => item.status === "fulfilled").map((item) => item.value);
-        const successCount = successImages.length;
-        const failCount = generationCount - successCount;
-        const failed = result.find((item): item is PromiseRejectedResult => item.status === "rejected");
-        const error = failed?.reason instanceof Error ? failed.reason.message : failCount ? t("workbench.generationFailed") : undefined;
-        if (agentTaskId) updateAgentTask(agentTaskId, { status: successCount ? "succeeded" : "failed", successCount, failCount, error: successCount ? undefined : error });
-
         try {
+            const result = await runWithConcurrency(generationCount, readImageConcurrency(snapshot.config.imageConcurrency), (index) => runGenerationSlot(index, snapshot));
+            const successImages = result.filter((item): item is PromiseFulfilledResult<GeneratedImage> => item.status === "fulfilled").map((item) => item.value);
+            const successCount = successImages.length;
+            const failCount = generationCount - successCount;
+            const failed = result.find((item): item is PromiseRejectedResult => item.status === "rejected");
+            const error = failed?.reason instanceof Error ? failed.reason.message : failCount ? t("workbench.generationFailed") : undefined;
+            if (agentTaskId) updateAgentTask(agentTaskId, { status: successCount ? "succeeded" : "failed", successCount, failCount, error: successCount ? undefined : error });
             const persisted = await Promise.allSettled(successImages.map(persistGeneratedImage));
             const logImages = persisted.map((item, index) => (item.status === "fulfilled" ? item.value : successImages[index]));
             if (persisted.some((item) => item.status === "rejected")) message.warning(t("imageWorkbench.persistenceFailed"));
@@ -206,6 +215,7 @@ export default function ImagePage() {
             );
             successCount ? message.success(t("imageWorkbench.generated")) : message.error(failed?.reason instanceof Error ? failed.reason.message : t("workbench.generationFailed"));
         } finally {
+            runningRef.current = false;
             setRunning(false);
         }
     };
@@ -314,7 +324,6 @@ export default function ImagePage() {
         if (log.config.quality) updateConfig("quality", log.config.quality);
         if (log.config.size) updateConfig("size", log.config.size);
         if (log.config.count) updateConfig("count", log.config.count);
-        updateConfig("imageDispatchMode", normalizeStoredImageDispatchMode(log.config.imageDispatchMode));
         if (log.config.imageConcurrency) updateConfig("imageConcurrency", log.config.imageConcurrency);
         setResults(log.images.map((image) => ({ id: image.id, status: "success", image })));
     };
@@ -345,7 +354,7 @@ export default function ImagePage() {
         } catch (error) {
             const detail = error instanceof Error ? error.message : t("workbench.generationFailed");
             const reason = deliveryImage ? t("imageWorkbench.deliveryFailed", { reason: detail }) : detail;
-            setResults((value) => updateResultAt(value, index, { status: "failed", deliveryImage, error: reason }));
+            setResults((value) => updateResultAt(value, index, { status: "failed", deliveryImage, retryable: Boolean(deliveryImage) || isImageRequestRetryable(error), error: reason }));
             throw new Error(reason);
         }
     };
@@ -370,14 +379,20 @@ export default function ImagePage() {
     };
 
     const retryResult = async (index: number) => {
-        const deliveryImage = results[index]?.deliveryImage;
+        const currentResult = results[index];
+        if (!currentResult || !canRetryImageResult(currentResult)) return;
+        const deliveryImage = currentResult.deliveryImage;
         const snapshot = deliveryImage ? { text: prompt.trim(), config: { ...effectiveConfig, model, count: "1" }, references: [...references] } : buildRequestSnapshot();
         if (!snapshot) return;
         setPreviewLog(null);
         setResults((value) => updateResultAt(value, index, { status: "pending", error: undefined, image: undefined }));
         const retryStartedAt = performance.now();
         try {
-            const image = deliveryImage ? await prepareResultImage(index, deliveryImage, retryStartedAt) : await runGenerationSlot(index, snapshot);
+            const image = await retryImageResult(currentResult, {
+                retryDelivery: (existingImage) => prepareResultImage(index, existingImage, retryStartedAt),
+                retryGeneration: () => runGenerationSlot(index, snapshot),
+            });
+            if (!image) return;
             let logImage = image;
             try {
                 logImage = await persistGeneratedImage(image);
@@ -545,7 +560,7 @@ export default function ImagePage() {
                                     result.status === "success" && result.image ? (
                                         <ResultImageCard key={result.id} image={result.image} index={index} onEdit={addResultToReferences} onDownload={downloadImage} onSaveAsset={saveResultToAssets} />
                                     ) : result.status === "failed" ? (
-                                        <FailedImageCard key={result.id} error={result.error || t("workbench.generationFailed")} downloadOnly={Boolean(result.deliveryImage)} onRetry={() => retryResult(index)} />
+                                        <FailedImageCard key={result.id} error={result.error || t("workbench.generationFailed")} downloadOnly={Boolean(result.deliveryImage)} retryable={canRetryImageResult(result)} onRetry={() => retryResult(index)} />
                                     ) : (
                                         <PendingImageCard key={result.id} />
                                     ),
@@ -679,7 +694,7 @@ function PendingImageCard() {
     );
 }
 
-function FailedImageCard({ error, downloadOnly, onRetry }: { error: string; downloadOnly: boolean; onRetry: () => void }) {
+function FailedImageCard({ error, downloadOnly, retryable, onRetry }: { error: string; downloadOnly: boolean; retryable: boolean; onRetry: () => void }) {
     const { t } = useTranslation();
     return (
         <div className="overflow-hidden rounded-lg border border-red-200 bg-red-50 dark:border-red-950 dark:bg-red-950/20">
@@ -690,9 +705,13 @@ function FailedImageCard({ error, downloadOnly, onRetry }: { error: string; down
                 </Typography.Paragraph>
             </div>
             <div className="flex justify-end border-t border-red-200 p-3 dark:border-red-950">
-                <Button size="small" danger onClick={onRetry}>
-                    {t(downloadOnly ? "imageWorkbench.retryDownload" : "workbench.retry")}
-                </Button>
+                {retryable ? (
+                    <Button size="small" danger onClick={onRetry}>
+                        {t(downloadOnly ? "imageWorkbench.retryDownload" : "workbench.retry")}
+                    </Button>
+                ) : (
+                    <Typography.Text className="text-xs text-red-500 dark:text-red-300">{t("imageWorkbench.retryBlockedAccepted")}</Typography.Text>
+                )}
             </div>
         </div>
     );
@@ -874,13 +893,8 @@ function normalizeLogConfig(log: Partial<GenerationLog>): GenerationLogConfig {
         quality: log.config?.quality || log.quality || "",
         size: log.config?.size || log.size || "",
         count: log.config?.count || String(log.imageCount || log.successCount || 1),
-        imageDispatchMode: normalizeStoredImageDispatchMode(log.config?.imageDispatchMode),
         imageConcurrency: log.config?.imageConcurrency || "5",
     };
-}
-
-function normalizeStoredImageDispatchMode(value: unknown): AiConfig["imageDispatchMode"] {
-    return value === "async" ? "async" : "sync";
 }
 
 async function runWithConcurrency<T>(count: number, concurrency: number, task: (index: number) => Promise<T>) {
@@ -951,7 +965,6 @@ function buildLog({
         quality: config.quality,
         size: config.size,
         count: config.count,
-        imageDispatchMode: config.imageDispatchMode,
         imageConcurrency: config.imageConcurrency,
     };
     return {

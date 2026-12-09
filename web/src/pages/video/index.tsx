@@ -14,6 +14,7 @@ import { canvasThemes } from "@/lib/canvas-theme";
 import { formatBytes, formatDuration } from "@/lib/image-utils";
 import {
     boolConfig,
+    isOfficialVideoModelConfig,
     isMinimaxH3VideoModel,
     isSeedanceVideoConfig,
     minimaxH3VideoReferenceError,
@@ -123,7 +124,8 @@ export default function VideoPage() {
 
     const model = effectiveConfig.videoModel || effectiveConfig.model;
     const minimaxH3 = isMinimaxH3VideoModel(model);
-    const canGenerate = Boolean(prompt.trim());
+    const videoSupported = isOfficialVideoModelConfig(effectiveConfig, model);
+    const canGenerate = Boolean(prompt.trim()) && videoSupported;
 
     useEffect(() => {
         if (!running || !startedAt) return;
@@ -291,6 +293,10 @@ export default function VideoPage() {
         const text = prompt.trim();
         if (!text) {
             message.error(t("videoWorkbench.promptRequired"));
+            return null;
+        }
+        if (!isOfficialVideoModelConfig(effectiveConfig, model)) {
+            message.error(t("videoWorkbench.officialPathOnly"));
             return null;
         }
         if (!isAiConfigReady(effectiveConfig, model)) {
@@ -749,6 +755,7 @@ function GenerationSettings({ config, model, updateConfig, openConfigDialog }: {
             <label className="col-span-2 block min-w-0 sm:col-span-1">
                 <span className="mb-1.5 block text-sm font-semibold sm:mb-2 sm:text-base">{t("workbench.model")}</span>
                 <ModelPicker config={config} value={model} onChange={(value) => updateConfig("videoModel", value)} capability="video" fullWidth onMissingConfig={() => openConfigDialog(false)} />
+                {!isOfficialVideoModelConfig(config, model) ? <p className="mt-1.5 text-xs text-amber-700 dark:text-amber-300">{t("videoWorkbench.officialPathOnly")}</p> : null}
             </label>
             <div className="col-span-2">
                 <VideoSettingsPanel config={config} onConfigChange={(key, value) => updateConfig(key, value)} theme={theme} showTitle={false} className="space-y-4" />

@@ -419,8 +419,10 @@ function normalizeApiFormat(apiFormat: unknown): ApiCallFormat {
     return apiFormat === "gemini" || apiFormat === "ark" ? apiFormat : "openai";
 }
 
-function normalizeImageDispatchMode(value: unknown): ImageDispatchMode {
-    return value === "async" ? "async" : "sync";
+function normalizeImageDispatchMode(_value: unknown): ImageDispatchMode {
+    // Keep this legacy preference in the persisted schema, but migrate old
+    // asynchronous settings to the standard synchronous Images API flow.
+    return "sync";
 }
 
 function migrateImagePollInterval(value: string | undefined) {
@@ -431,8 +433,9 @@ function migrateImagePollTimeout(value: string | undefined) {
     return !value || value === "600000" ? defaultConfig.imagePollTimeoutMs : value;
 }
 
-function normalizeImageResponseFormat(value: unknown): ImageResponseFormat {
-    return value === "url" ? "url" : "b64_json";
+function normalizeImageResponseFormat(_value: unknown): ImageResponseFormat {
+    // Avoid depending on external media-proxy URLs for generated image bytes.
+    return "b64_json";
 }
 
 function uniqueModelOptions(models: string[]) {

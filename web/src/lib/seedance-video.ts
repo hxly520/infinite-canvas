@@ -73,6 +73,21 @@ export function isSeedanceVideoModel(model: string) {
     return value.includes("seedance") || value.includes("doubao-seedance");
 }
 
+export function isOfficialSeedanceVideoConfig(config: AiConfig, value: string) {
+    const requestConfig = resolveModelRequestConfig(config, value);
+    return requestConfig.apiFormat === "openai" && isSeedanceVideoModel(modelOptionName(value));
+}
+
+export function isOfficialGrokVideoModel(model: string) {
+    const value = modelOptionName(model).toLowerCase();
+    return value.includes("grok") && (value.includes("video") || value.includes("vedio"));
+}
+
+export function isOfficialVideoModelConfig(config: AiConfig, value: string) {
+    const requestConfig = resolveModelRequestConfig(config, value);
+    return requestConfig.apiFormat === "openai" && (isSeedanceVideoModel(modelOptionName(value)) || isOfficialGrokVideoModel(value));
+}
+
 export function isMinimaxH3VideoModel(model: string) {
     const value = modelOptionName(model).toLowerCase();
     return value.includes("minimax-h3") || value.includes("minimax_h3") || value === "h3-2k";
